@@ -18,9 +18,11 @@ def _node_to_xml(node: Node, parent_el) -> None:
         active="1" if node.is_active else "0",
         collapsed="1" if node.is_collapsed else "0",
         executable="1" if node.is_executable else "0",
+        remote="1" if node.is_remote else "0",
     )
     etree.SubElement(node_el, "description").text = node.description
     etree.SubElement(node_el, "notes").text = etree.CDATA(node.notes or "")
+    etree.SubElement(node_el, "remote_targets").text = etree.CDATA(node.remote_targets or "")
 
     vars_el = etree.SubElement(node_el, "vars")
     for v in node.variables:

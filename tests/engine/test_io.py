@@ -216,3 +216,33 @@ def test_executable_on_an_if_node_round_trips_but_can_exec_stays_false(tmp_path)
     reread = read_flow(path).roots[0]
     assert reread.is_executable is True
     assert can_exec(reread) is False
+
+
+def test_remote_flag_and_targets_round_trip(tmp_path):
+    node = Node(
+        id=str(uuid.uuid4()), name="deploy", type=NodeType.NOOP,
+        is_remote=True, remote_targets="deploy@srv1\n$EXTRA_HOSTS\n",
+    )
+    path = tmp_path / "remote.flow"
+    write_flow(Graph(roots=[node]), path)
+    read = read_flow(path).roots[0]
+    assert read.is_remote is True
+    assert read.remote_targets == "deploy@srv1\n$EXTRA_HOSTS\n"
+
+
+def test_remote_flag_written_as_attribute():
+    node = Node(id=str(uuid.uuid4()), name="deploy", type=NodeType.NOOP, is_remote=True)
+    assert b'remote="1"' in graph_to_xml(Graph(roots=[node]))
+
+
+def test_remote_absent_from_a_legacy_flow_reads_as_off(tmp_path):
+    path = tmp_path / "legacy.flow"
+    path.write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<flow version="1.0"><children>'
+        b'<node type="noop" name="deploy" active="1" collapsed="0"/>'
+        b'</children></flow>\n'
+    )
+    node = read_flow(path).roots[0]
+    assert node.is_remote is False
+    assert node.remote_targets == ""
