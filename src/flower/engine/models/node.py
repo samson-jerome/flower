@@ -39,6 +39,8 @@ class Node:
     is_active:     bool           = True
     is_collapsed:  bool           = False
     is_executable: bool           = False
+    is_remote:     bool           = False
+    remote_targets: str           = ""
     description:   str            = ""
     notes:         str            = ""
     variables:     list[Variable] = field(default_factory=list)
@@ -58,3 +60,36 @@ def can_exec(node: Node) -> bool:
     node.is_active -- deliberately not folded in here, since the pill stays
     visible (greyed) on an inactive node."""
     return node.is_executable and node.type in EXECUTABLE_TYPES
+
+
+class RemoteConflict(StrEnum):
+    """Why a node cannot be made remote: remote blocks never nest."""
+    ANCESTOR   = "ancestor"
+    DESCENDANT = "descendant"
+
+
+def has_remote_ancestor(node: Node) -> bool:
+    """Whether a strict ancestor of `node` is remote."""
+    ancestor = node.parent
+    while ancestor is not None:
+        if ancestor.is_remote:
+            return True
+        ancestor = ancestor.parent
+    return False
+
+
+def has_remote_descendant(node: Node) -> bool:
+    """Whether a strict descendant of `node` is remote."""
+    return any(child.is_remote or has_remote_descendant(child) for child in node.children)
+
+
+def remote_conflict(node: Node) -> RemoteConflict | None:
+    """Why `node` cannot be made remote, or None when the flag is allowed.
+    `node`'s own flag is not considered, so the answer is the same whether
+    it is being checked or already is. An ancestor is reported first: that
+    is the flag which wins at generation time."""
+    if has_remote_ancestor(node):
+        return RemoteConflict.ANCESTOR
+    if has_remote_descendant(node):
+        return RemoteConflict.DESCENDANT
+    return None
