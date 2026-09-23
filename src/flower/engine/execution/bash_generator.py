@@ -115,18 +115,25 @@ class _Remotes:
     main script's own file stem, which prefixes every sub-script name."""
     stem:    str
     scripts: dict[str, str] = field(default_factory=dict)
-    _bases:  set[str]       = field(default_factory=set)
+    _names:  set[str]       = field(default_factory=set)
 
-    def claim(self, label: str) -> str:
+    def claim(self, label: str, suffixes: tuple[str, ...] = ("",)) -> str:
         """Unique file-name base (no extension) for a remote node named
-        `label`. Two remote nodes with the same slug get -2, -3... in
-        pre-order."""
-        base = f"{self.stem}.remote.{_slug(label)}"
+        `label`, whose sub-scripts are `<base><suffix>.sh` for each suffix --
+        an IF node claims ".then" and ".else" at once. Every file name is
+        reserved, so no two nodes can end up with the same file, whatever
+        their names (an IF "check" against a node "check.then"). A taken
+        name gets -2, -3... in pre-order.
+
+        The stem is sanitized like the label, without the length cap: a
+        flow name is free text too, and the resulting name is inserted
+        unquoted in the script and re-parsed by the target's shell."""
+        base = f"{_LABEL_RE.sub('_', self.stem)}.remote.{_slug(label)}"
         candidate, n = base, 2
-        while candidate in self._bases:
+        while any(f"{candidate}{suffix}.sh" in self._names for suffix in suffixes):
             candidate = f"{base}-{n}"
             n += 1
-        self._bases.add(candidate)
+        self._names.update(f"{candidate}{suffix}.sh" for suffix in suffixes)
         return candidate
 
 
@@ -143,7 +150,9 @@ def _remote_header(settings: RemoteSettings) -> list[str]:
     """Lines emitted once, after the flow banner, when the main script holds
     at least one remote block. fl_remote() sends the env resolved at call
     time (export -p) followed by the sub-script as one payload file, runs it
-    on the target and returns its exit code."""
+    on the target and returns its exit code. A sub-script that cannot be
+    read (the main script copied without it) fails the call before anything
+    is sent, rather than running an env-only payload that reports success."""
     command = "bash /tmp/$3"
     if settings.cleanup:
         command = "bash /tmp/$3; rc=\\$?; rm -f /tmp/$3; exit \\$rc"
@@ -155,7 +164,7 @@ def _remote_header(settings: RemoteSettings) -> list[str]:
         "fl_remote() {  # $1 target, $2 local sub-script, $3 file name on the target",
         "    local payload rc",
         "    payload=$(mktemp) || return 1",
-        '    { export -p; cat "$2"; } > "$payload"',
+        '    { export -p; cat "$2"; } > "$payload" || { rm -f "$payload"; return 1; }',
         '    scp $FL_SSH_OPTS "$payload" "$1:/tmp/$3" &&',
         f'        ssh $FL_SSH_OPTS "$1" "{command}"',
         "    rc=$?",
@@ -199,7 +208,12 @@ def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
     file name keeps two queues on the same host (listed twice) apart.
     `wait` is given the queues' pids so it does not also wait for background
     jobs a script node may have started. `< /dev/null` stops the background
-    ssh calls from competing for the terminal's stdin."""
+    ssh calls from competing for the terminal's stdin.
+
+    Background jobs of a script start with SIGINT ignored, so Ctrl-C alone
+    would stop the main script and leave the queues dispatching: the trap
+    kills the queues and ends the script, as Ctrl-C does anywhere else. An
+    iteration already running on a target finishes; no new one starts."""
     index = _loop_index(node)
     base  = name.removesuffix(".sh")
     return [
@@ -212,6 +226,7 @@ def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
         f'{pad}    echo "Remote ${{FL_NODE_NAME}}: no target" >&2',
         f"{pad}else",
         f"{pad}    FL_PIDS=()",
+        f"""{pad}    trap 'kill "${{FL_PIDS[@]}}" 2>/dev/null; exit 130' INT TERM""",
         f"{pad}    for ((FL_T=0; FL_T<${{#FL_HOSTS[@]}}; FL_T++)); do",
         f"{pad}        (",
         f"{pad}            for ((FL_K=FL_T; FL_K<${{#FL_ITEMS[@]}}; FL_K+=${{#FL_HOSTS[@]}})); do",
@@ -225,6 +240,7 @@ def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
         f"{pad}        FL_PIDS+=($!)",
         f"{pad}    done",
         f'{pad}    wait "${{FL_PIDS[@]}}"',
+        f"{pad}    trap - INT TERM",
         f"{pad}fi",
     ]
 
@@ -294,7 +310,7 @@ def _generate_node(
         lines.append(f"{pad}if [ {condition} ]; then")
         # Claimed once for both branches, so they share one base name.
         base = (
-            remotes.claim(node.name)
+            remotes.claim(node.name, (".then", ".else"))
             if _is_remote_carrier(node, node.children[:2], remotes) else None
         )
         targets = _remote_targets(node)

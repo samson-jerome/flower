@@ -1401,7 +1401,7 @@ def test_the_remote_header_follows_the_banner_and_bakes_the_ssh_options():
         "FL_SSH_OPTS='-o Port=2222'\n"
     )
     assert (
-        '    { export -p; cat "$2"; } > "$payload"\n'
+        '    { export -p; cat "$2"; } > "$payload" || { rm -f "$payload"; return 1; }\n'
         '    scp $FL_SSH_OPTS "$payload" "$1:/tmp/$3" &&\n'
         '        ssh $FL_SSH_OPTS "$1" "bash /tmp/$3"\n'
     ) in main
@@ -1535,6 +1535,7 @@ def test_a_remote_loop_collects_its_items_then_spreads_them_over_the_targets():
         '    echo "Remote ${FL_NODE_NAME}: no target" >&2\n'
         "else\n"
         "    FL_PIDS=()\n"
+        """    trap 'kill "${FL_PIDS[@]}" 2>/dev/null; exit 130' INT TERM\n"""
         "    for ((FL_T=0; FL_T<${#FL_HOSTS[@]}; FL_T++)); do\n"
         "        (\n"
         "            for ((FL_K=FL_T; FL_K<${#FL_ITEMS[@]}; FL_K+=${#FL_HOSTS[@]})); do\n"
@@ -1549,6 +1550,7 @@ def test_a_remote_loop_collects_its_items_then_spreads_them_over_the_targets():
         "        FL_PIDS+=($!)\n"
         "    done\n"
         '    wait "${FL_PIDS[@]}"\n'
+        "    trap - INT TERM\n"
         "fi\n"
     )
 
@@ -1575,3 +1577,19 @@ def test_a_remote_loop_without_active_child_generates_like_a_plain_loop():
     )
     assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
         generate_scripts(Graph(roots=[plain]), "demo.flow")
+
+
+def test_the_main_script_stem_is_slugged_in_sub_script_names():
+    scripts = generate_scripts(Graph(roots=[_carrier()]), "l'inventaire du mois.flow")
+    assert list(scripts.remotes) == ["l_inventaire_du_mois.remote.deploy.sh"]
+
+
+@pytest.mark.parametrize("if_first", [True, False])
+def test_an_if_branch_name_never_collides_with_another_remote_node(if_first):
+    check, other = _remote_if(), _carrier("check.then")
+    roots = [check, other] if if_first else [other, check]
+    scripts = generate_scripts(Graph(roots=roots), "demo.flow")
+    assert len(scripts.remotes) == 3
+    yes_script, = (n for n, text in scripts.remotes.items() if "FL_NODE_NAME='yes'" in text)
+    assert yes_script.endswith(".then.sh")
+    assert f'"$FL_DIR/{yes_script}"' in scripts.main
