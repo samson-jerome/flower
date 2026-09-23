@@ -188,6 +188,47 @@ def _fanout_lines(name: str, targets: str, pad: str) -> list[str]:
     ]
 
 
+def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
+    """Spread a LOOP node's iterations over its targets, round robin: one
+    background queue per target, each running its share in order, then wait
+    for all queues. The index values are collected first by the regular
+    loop header, so an expression is evaluated once, not once per queue.
+
+    The empty-target guard is not cosmetic: with no target the queue step
+    would be 0 and the inner loop would never end. `_$FL_K` in the remote
+    file name keeps two queues on the same host (listed twice) apart.
+    `wait` is given the queues' pids so it does not also wait for background
+    jobs a script node may have started. `< /dev/null` stops the background
+    ssh calls from competing for the terminal's stdin."""
+    index = _loop_index(node)
+    base  = name.removesuffix(".sh")
+    return [
+        f"{pad}FL_ITEMS=()",
+        f"{pad}{_loop_header(node)}",
+        f'{pad}    FL_ITEMS+=("${index}")',
+        f"{pad}done",
+        f"{pad}FL_HOSTS=({_remote_targets(node)})",
+        f"{pad}if (( ${{#FL_HOSTS[@]}} == 0 )); then",
+        f'{pad}    echo "Remote ${{FL_NODE_NAME}}: no target" >&2',
+        f"{pad}else",
+        f"{pad}    FL_PIDS=()",
+        f"{pad}    for ((FL_T=0; FL_T<${{#FL_HOSTS[@]}}; FL_T++)); do",
+        f"{pad}        (",
+        f"{pad}            for ((FL_K=FL_T; FL_K<${{#FL_ITEMS[@]}}; FL_K+=${{#FL_HOSTS[@]}})); do",
+        f"{pad}                {index}=${{FL_ITEMS[FL_K]}}",
+        f"{pad}                export {index}",
+        f'{pad}                echo "Remote ${{FL_NODE_NAME}} -> ${{FL_HOSTS[FL_T]}} ({index}=${index})"',
+        f'{pad}                fl_remote "${{FL_HOSTS[FL_T]}}" "$FL_DIR/{name}" "{base}_$FL_K.sh" < /dev/null \\',
+        f'{pad}                    || echo "Remote failed on ${{FL_HOSTS[FL_T]}} ({index}=${index})" >&2',
+        f"{pad}            done",
+        f"{pad}        ) &",
+        f"{pad}        FL_PIDS+=($!)",
+        f"{pad}    done",
+        f'{pad}    wait "${{FL_PIDS[@]}}"',
+        f"{pad}fi",
+    ]
+
+
 def _is_remote_carrier(node: Node, children: list[Node], remotes: _Remotes | None) -> bool:
     """Whether `node` switches `children` to remote execution: it is flagged,
     it is not itself inside a remote block (remotes is None there), and at
@@ -270,6 +311,10 @@ def _generate_node(
             lines.append(f"{pad}else")
             lines.extend(false_lines)
         lines.append(f"{pad}fi")
+    elif node.type == NodeType.LOOP and _is_remote_carrier(node, node.children, remotes):
+        name = f"{remotes.claim(node.name)}.sh"
+        remotes.scripts[name] = _sub_script(node.children, interpreters)
+        lines.extend(_loop_fanout_lines(node, name, pad))
     elif node.type == NodeType.LOOP:
         lines.append(f"{pad}{_loop_header(node)}")
         lines.append(f"{pad}    export {_loop_index(node)}")

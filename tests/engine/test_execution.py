@@ -1511,3 +1511,67 @@ def test_a_remote_if_without_active_branch_generates_like_a_plain_one():
     )
     assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
         generate_scripts(Graph(roots=[plain]), "demo.flow")
+
+
+def _remote_loop(type_data, targets="srv1\nsrv2"):
+    return _link(
+        _loop_node("calc", type_data, is_remote=True, remote_targets=targets), [_node("work")]
+    )
+
+
+def test_a_remote_loop_collects_its_items_then_spreads_them_over_the_targets():
+    loop = _remote_loop({"index": "i", "mode": "range", "start": 1, "end": 3, "step": 1})
+    scripts = generate_scripts(Graph(roots=[loop]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.calc.sh"]
+    assert "FL_NODE_NAME='work'" in scripts.remotes["demo.remote.calc.sh"]
+    assert scripts.main.endswith(
+        "\nFL_NODE_NAME='calc'\necho Executing ${FL_NODE_NAME}\n"
+        "FL_ITEMS=()\n"
+        "for ((i=1; i<=3; i+=1)); do\n"
+        '    FL_ITEMS+=("$i")\n'
+        "done\n"
+        "FL_HOSTS=(srv1 srv2)\n"
+        "if (( ${#FL_HOSTS[@]} == 0 )); then\n"
+        '    echo "Remote ${FL_NODE_NAME}: no target" >&2\n'
+        "else\n"
+        "    FL_PIDS=()\n"
+        "    for ((FL_T=0; FL_T<${#FL_HOSTS[@]}; FL_T++)); do\n"
+        "        (\n"
+        "            for ((FL_K=FL_T; FL_K<${#FL_ITEMS[@]}; FL_K+=${#FL_HOSTS[@]})); do\n"
+        "                i=${FL_ITEMS[FL_K]}\n"
+        "                export i\n"
+        '                echo "Remote ${FL_NODE_NAME} -> ${FL_HOSTS[FL_T]} (i=$i)"\n'
+        '                fl_remote "${FL_HOSTS[FL_T]}" "$FL_DIR/demo.remote.calc.sh" '
+        '"demo.remote.calc_$FL_K.sh" < /dev/null \\\n'
+        '                    || echo "Remote failed on ${FL_HOSTS[FL_T]} (i=$i)" >&2\n'
+        "            done\n"
+        "        ) &\n"
+        "        FL_PIDS+=($!)\n"
+        "    done\n"
+        '    wait "${FL_PIDS[@]}"\n'
+        "fi\n"
+    )
+
+
+def test_a_remote_loop_collects_an_expression_with_the_regular_header():
+    loop = _remote_loop({"index": "f", "mode": "expression", "expression": "ls *.csv"})
+    main = generate_scripts(Graph(roots=[loop]), "demo.flow").main
+    assert 'FL_ITEMS=()\nfor f in $(ls *.csv); do\n    FL_ITEMS+=("$f")\ndone\n' in main
+
+
+def test_a_remote_loop_with_an_empty_index_uses_the_generated_name():
+    loop = _remote_loop({"index": "", "mode": "list", "items": "a"})
+    main = generate_scripts(Graph(roots=[loop]), "demo.flow").main
+    assert 'FL_ITEMS+=("$FL_LOOP_INDEX")' in main
+    assert "export FL_LOOP_INDEX\n" in main
+
+
+def test_a_remote_loop_without_active_child_generates_like_a_plain_loop():
+    data = {"index": "i", "mode": "list", "items": "a"}
+    plain   = _link(_loop_node("calc", data), [_node("work", is_active=False)])
+    flagged = _link(
+        _loop_node("calc", data, is_remote=True, remote_targets="srv1"),
+        [_node("work", is_active=False)],
+    )
+    assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
+        generate_scripts(Graph(roots=[plain]), "demo.flow")
