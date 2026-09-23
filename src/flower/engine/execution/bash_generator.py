@@ -195,6 +195,20 @@ def _is_remote_carrier(node: Node, children: list[Node], remotes: _Remotes | Non
     return remotes is not None and node.is_remote and any(c.is_active for c in children)
 
 
+def _branch_lines(
+    child: Node, base: str | None, suffix: str, targets: str,
+    interpreters: dict[str, str], indent: int, remotes: _Remotes | None,
+) -> list[str]:
+    """Lines for one IF branch: the child itself, or, when the IF node is a
+    remote carrier (`base` set), a fan-out to a sub-script holding it. An
+    inactive child generates nothing either way."""
+    if base is not None and child.is_active:
+        name = f"{base}.{suffix}.sh"
+        remotes.scripts[name] = _sub_script([child], interpreters)
+        return _fanout_lines(name, targets, "    " * indent)
+    return _generate_node(child, interpreters, indent, leading_blank=False, remotes=remotes)
+
+
 def _generate_node(
     node: Node, interpreters: dict[str, str], indent: int = 0, leading_blank: bool = True,
     remotes: _Remotes | None = None,
@@ -237,15 +251,19 @@ def _generate_node(
     if node.type == NodeType.IF:
         condition = node.type_data.get("condition", "")
         lines.append(f"{pad}if [ {condition} ]; then")
+        # Claimed once for both branches, so they share one base name.
+        base = (
+            remotes.claim(node.name)
+            if _is_remote_carrier(node, node.children[:2], remotes) else None
+        )
+        targets = _remote_targets(node)
         true_lines = (
-            _generate_node(node.children[0], interpreters, indent + 1, leading_blank=False,
-                           remotes=remotes)
+            _branch_lines(node.children[0], base, "then", targets, interpreters, indent + 1, remotes)
             if node.children else []
         )
         lines.extend(true_lines if true_lines else [f"{pad}    :"])
         false_lines = (
-            _generate_node(node.children[1], interpreters, indent + 1, leading_blank=False,
-                           remotes=remotes)
+            _branch_lines(node.children[1], base, "else", targets, interpreters, indent + 1, remotes)
             if len(node.children) > 1 else []
         )
         if false_lines:

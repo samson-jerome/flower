@@ -1470,3 +1470,44 @@ def test_write_bash_script_writes_the_sub_scripts_too(tmp_path):
     write_bash_script(Graph(roots=[_carrier()]), tmp_path / "demo.flow")
     assert (tmp_path / "demo.remote.deploy.sh").exists()
     assert '"$FL_DIR/demo.remote.deploy.sh"' in (tmp_path / "demo.sh").read_text()
+
+
+def _remote_if(then_active=True, else_active=True):
+    return _link(
+        _if_node("check", "-f /tmp/x", is_remote=True, remote_targets="srv1"),
+        [_node("yes", is_active=then_active), _node("no", is_active=else_active)],
+    )
+
+
+def test_a_remote_if_keeps_its_condition_local_and_sends_each_branch():
+    scripts = generate_scripts(Graph(roots=[_remote_if()]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.then.sh", "demo.remote.check.else.sh"]
+    assert "if [ -f /tmp/x ]; then\n    for FL_HOST in srv1; do\n" in scripts.main
+    then_part, else_part = scripts.main.split("\nelse\n")
+    assert '"$FL_DIR/demo.remote.check.then.sh"' in then_part
+    assert '"$FL_DIR/demo.remote.check.else.sh"' in else_part
+    assert "FL_NODE_NAME='yes'" in scripts.remotes["demo.remote.check.then.sh"]
+    assert "FL_NODE_NAME='no'" in scripts.remotes["demo.remote.check.else.sh"]
+    assert "FL_NODE_NAME='yes'" not in scripts.main
+
+
+def test_a_remote_if_with_an_inactive_else_branch_sends_only_the_then_branch():
+    scripts = generate_scripts(Graph(roots=[_remote_if(else_active=False)]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.then.sh"]
+    assert "\nelse\n" not in scripts.main
+
+
+def test_a_remote_if_with_an_inactive_then_branch_keeps_the_colon_filler():
+    scripts = generate_scripts(Graph(roots=[_remote_if(then_active=False)]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.else.sh"]
+    assert "if [ -f /tmp/x ]; then\n    :\nelse\n" in scripts.main
+
+
+def test_a_remote_if_without_active_branch_generates_like_a_plain_one():
+    plain = _link(_if_node("check", "-f /tmp/x"), [_node("yes", is_active=False)])
+    flagged = _link(
+        _if_node("check", "-f /tmp/x", is_remote=True, remote_targets="srv1"),
+        [_node("yes", is_active=False)],
+    )
+    assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
+        generate_scripts(Graph(roots=[plain]), "demo.flow")
