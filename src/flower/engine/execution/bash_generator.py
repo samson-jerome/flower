@@ -1,5 +1,6 @@
 from __future__ import annotations
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from flower.engine.models.graph import Graph
 from flower.engine.models.node import Node, NodeType, Variable, VariableOperation
@@ -91,8 +92,112 @@ def _loop_header(node: Node) -> str:
     return f"for (({index}={start}; {index}<={end}; {index}+={step})); do"
 
 
+@dataclass(frozen=True)
+class RemoteSettings:
+    """User preferences baked into a generated script that has remote nodes:
+    `ssh_options` is inserted unquoted in every ssh and scp call, `cleanup`
+    deletes the script from the target once it has run."""
+    ssh_options: str  = ""
+    cleanup:     bool = False
+
+
+@dataclass
+class GeneratedScripts:
+    """The main script, plus one sub-script per remote block, keyed by the
+    file name the main script refers to it by."""
+    main:    str
+    remotes: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class _Remotes:
+    """Sub-scripts collected while generating one main script. `stem` is the
+    main script's own file stem, which prefixes every sub-script name."""
+    stem:    str
+    scripts: dict[str, str] = field(default_factory=dict)
+    _bases:  set[str]       = field(default_factory=set)
+
+    def claim(self, label: str) -> str:
+        """Unique file-name base (no extension) for a remote node named
+        `label`. Two remote nodes with the same slug get -2, -3... in
+        pre-order."""
+        base = f"{self.stem}.remote.{_slug(label)}"
+        candidate, n = base, 2
+        while candidate in self._bases:
+            candidate = f"{base}-{n}"
+            n += 1
+        self._bases.add(candidate)
+        return candidate
+
+
+def _remote_targets(node: Node) -> str:
+    """The node's targets, one per non-blank line, stripped and joined with a
+    space -- deliberately unquoted, so bash expands `deploy@$HOST` and splits
+    a `$HOSTS` holding several hosts."""
+    return " ".join(
+        line.strip() for line in node.remote_targets.splitlines() if line.strip()
+    )
+
+
+def _remote_header(settings: RemoteSettings) -> list[str]:
+    """Lines emitted once, after the flow banner, when the main script holds
+    at least one remote block. fl_remote() sends the env resolved at call
+    time (export -p) followed by the sub-script as one payload file, runs it
+    on the target and returns its exit code."""
+    command = "bash /tmp/$3"
+    if settings.cleanup:
+        command = "bash /tmp/$3; rc=\\$?; rm -f /tmp/$3; exit \\$rc"
+    return [
+        "",
+        'FL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+        f"FL_SSH_OPTS={_shell_quote(settings.ssh_options)}",
+        "",
+        "fl_remote() {  # $1 target, $2 local sub-script, $3 file name on the target",
+        "    local payload rc",
+        "    payload=$(mktemp) || return 1",
+        '    { export -p; cat "$2"; } > "$payload"',
+        '    scp $FL_SSH_OPTS "$payload" "$1:/tmp/$3" &&',
+        f'        ssh $FL_SSH_OPTS "$1" "{command}"',
+        "    rc=$?",
+        '    rm -f "$payload"',
+        "    return $rc",
+        "}",
+    ]
+
+
+def _sub_script(children: list[Node], interpreters: dict[str, str]) -> str:
+    """A remote block's own script: its nodes at indent 0, each preceded by
+    the usual blank separator. No banner and no global variable: all of it
+    arrives through the payload's env. Generated without a _Remotes, so a
+    remote flag found in there is ignored -- nesting is not supported."""
+    lines = ["#!/bin/bash"]
+    for child in children:
+        lines.extend(_generate_node(child, interpreters))
+    return "\n".join(lines) + "\n"
+
+
+def _fanout_lines(name: str, targets: str, pad: str) -> list[str]:
+    """Run sub-script `name` on each target in turn. A failure is reported
+    and the next target still runs."""
+    return [
+        f"{pad}for FL_HOST in {targets}; do",
+        f'{pad}    echo "Remote ${{FL_NODE_NAME}} -> $FL_HOST"',
+        f'{pad}    fl_remote "$FL_HOST" "$FL_DIR/{name}" {name} \\',
+        f'{pad}        || echo "Remote failed on $FL_HOST" >&2',
+        f"{pad}done",
+    ]
+
+
+def _is_remote_carrier(node: Node, children: list[Node], remotes: _Remotes | None) -> bool:
+    """Whether `node` switches `children` to remote execution: it is flagged,
+    it is not itself inside a remote block (remotes is None there), and at
+    least one of those children would generate anything."""
+    return remotes is not None and node.is_remote and any(c.is_active for c in children)
+
+
 def _generate_node(
     node: Node, interpreters: dict[str, str], indent: int = 0, leading_blank: bool = True,
+    remotes: _Remotes | None = None,
 ) -> list[str]:
     """Lines for `node` and its subtree. Empty list if `node.is_active` is
     False (its whole subtree is skipped, matching traverse()'s former
@@ -113,7 +218,12 @@ def _generate_node(
     (invoked via heredoc, in its own process) can read it. The node's own
     variables stay outside the loop and are therefore evaluated once. No `:`
     filler is needed for an empty body: the `export` line already keeps
-    `do ... done` non-empty."""
+    `do ... done` non-empty.
+
+    `remotes` collects the sub-scripts of remote blocks; it is None inside a
+    sub-script, which is what makes a nested remote flag inert. A remote
+    node keeps its own block local and replaces its children by a fan-out
+    to a sub-script holding them."""
     if not node.is_active:
         return []
     pad = "    " * indent
@@ -128,12 +238,14 @@ def _generate_node(
         condition = node.type_data.get("condition", "")
         lines.append(f"{pad}if [ {condition} ]; then")
         true_lines = (
-            _generate_node(node.children[0], interpreters, indent + 1, leading_blank=False)
+            _generate_node(node.children[0], interpreters, indent + 1, leading_blank=False,
+                           remotes=remotes)
             if node.children else []
         )
         lines.extend(true_lines if true_lines else [f"{pad}    :"])
         false_lines = (
-            _generate_node(node.children[1], interpreters, indent + 1, leading_blank=False)
+            _generate_node(node.children[1], interpreters, indent + 1, leading_blank=False,
+                           remotes=remotes)
             if len(node.children) > 1 else []
         )
         if false_lines:
@@ -144,26 +256,38 @@ def _generate_node(
         lines.append(f"{pad}{_loop_header(node)}")
         lines.append(f"{pad}    export {_loop_index(node)}")
         for i, child in enumerate(node.children):
-            lines.extend(_generate_node(child, interpreters, indent + 1, leading_blank=i > 0))
+            lines.extend(_generate_node(child, interpreters, indent + 1, leading_blank=i > 0,
+                                        remotes=remotes))
         lines.append(f"{pad}done")
     else:
         lines.extend(_script_body_lines(node, interpreters, pad))
-        for child in node.children:
-            lines.extend(_generate_node(child, interpreters, indent))
+        if _is_remote_carrier(node, node.children, remotes):
+            name = f"{remotes.claim(node.name)}.sh"
+            remotes.scripts[name] = _sub_script(node.children, interpreters)
+            lines.extend(_fanout_lines(name, _remote_targets(node), pad))
+        else:
+            for child in node.children:
+                lines.extend(_generate_node(child, interpreters, indent, remotes=remotes))
     return lines
 
 
-def generate_bash_script(
-    graph: Graph, flow_name: str, interpreters: dict[str, str] | None = None
-) -> str:
-    """Build the full script text for `graph`. `flow_name` is the display
-    name of the .flow file (e.g. "demo.flow"), echoed once before any node.
-    `interpreters` maps a script node's language (sh/python/powershell/
-    javascript) to the shell command invoked via heredoc; defaults to
-    DEFAULT_INTERPRETERS when None. Pure function — no filesystem access.
-    """
+def generate_scripts(
+    graph: Graph, flow_name: str, interpreters: dict[str, str] | None = None,
+    remote: RemoteSettings | None = None, script_stem: str | None = None,
+) -> GeneratedScripts:
+    """Build the main script for `graph` and one sub-script per remote block.
+    `flow_name` is the display name of the .flow file (e.g. "demo.flow"),
+    echoed once before any node. `interpreters` maps a script node's language
+    (sh/python/powershell/javascript) to the shell command invoked via
+    heredoc; defaults to DEFAULT_INTERPRETERS when None. `remote` defaults to
+    RemoteSettings(). `script_stem` is the stem of the file the main script
+    will be written to, since the main script refers to its sub-scripts by
+    name; defaults to the stem of `flow_name`. Pure function -- no filesystem
+    access. A graph without an effective remote node yields exactly the
+    script it always did, and no sub-script."""
     interpreters = interpreters if interpreters is not None else DEFAULT_INTERPRETERS
-    lines = ["#!/bin/bash", "", f"echo Executing flow {_shell_quote(flow_name)}"]
+    remotes = _Remotes(script_stem if script_stem is not None else Path(flow_name).stem)
+    lines = []
 
     active_global_vars = [v for v in graph.variables if v.active]
     if active_global_vars:
@@ -172,8 +296,22 @@ def generate_bash_script(
             lines.append(_declare_variable(v))
 
     for root in graph.roots:
-        lines.extend(_generate_node(root, interpreters))
-    return "\n".join(lines) + "\n"
+        lines.extend(_generate_node(root, interpreters, remotes=remotes))
+
+    # The header depends on whether any remote block was met, so it is built
+    # once the nodes are.
+    header = ["#!/bin/bash", "", f"echo Executing flow {_shell_quote(flow_name)}"]
+    if remotes.scripts:
+        header.extend(_remote_header(remote if remote is not None else RemoteSettings()))
+    return GeneratedScripts("\n".join(header + lines) + "\n", remotes.scripts)
+
+
+def generate_bash_script(
+    graph: Graph, flow_name: str, interpreters: dict[str, str] | None = None,
+    remote: RemoteSettings | None = None,
+) -> str:
+    """The main script alone -- see generate_scripts()."""
+    return generate_scripts(graph, flow_name, interpreters, remote).main
 
 
 def _write_script(text: str, script_path: Path) -> None:
@@ -181,15 +319,26 @@ def _write_script(text: str, script_path: Path) -> None:
     script_path.chmod(0o755)
 
 
+def _write_scripts(
+    graph: Graph, flow_path: Path, script_path: Path,
+    interpreters: dict[str, str] | None, remote: RemoteSettings | None,
+) -> None:
+    """Write the main script to `script_path` and each sub-script next to
+    it, all executable."""
+    scripts = generate_scripts(graph, flow_path.name, interpreters, remote, script_path.stem)
+    _write_script(scripts.main, script_path)
+    for name, text in scripts.remotes.items():
+        _write_script(text, script_path.with_name(name))
+
+
 def write_bash_script(
-    graph: Graph, flow_path: Path, interpreters: dict[str, str] | None = None
+    graph: Graph, flow_path: Path, interpreters: dict[str, str] | None = None,
+    remote: RemoteSettings | None = None,
 ) -> None:
     """Generate the script for `graph` and write it next to `flow_path`
-    (same file name, .sh extension), then make it executable."""
-    _write_script(
-        generate_bash_script(graph, flow_path.name, interpreters), flow_path.with_suffix(".sh")
-    )
-
+    (same file name, .sh extension), then make it executable. Sub-scripts
+    of remote blocks are written alongside."""
+    _write_scripts(graph, flow_path, flow_path.with_suffix(".sh"), interpreters, remote)
 
 _LABEL_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -205,6 +354,7 @@ def _slug(label: str) -> str:
 def write_timestamped_bash_script(
     graph: Graph, flow_path: Path, timestamp: str,
     interpreters: dict[str, str] | None = None, label: str = "",
+    remote: RemoteSettings | None = None,
 ) -> Path:
     """Same content as write_bash_script, written to
     <stem>[_<label>]_<timestamp>.sh next to flow_path. Returns the path
@@ -215,5 +365,5 @@ def write_timestamped_bash_script(
     text."""
     suffix = f"_{_slug(label)}" if label else ""
     script_path = flow_path.with_name(f"{flow_path.stem}{suffix}_{timestamp}.sh")
-    _write_script(generate_bash_script(graph, flow_path.name, interpreters), script_path)
+    _write_scripts(graph, flow_path, script_path, interpreters, remote)
     return script_path
