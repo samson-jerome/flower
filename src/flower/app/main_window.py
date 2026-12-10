@@ -17,6 +17,7 @@ from flower.app.editor.editor_window import EditorWindow
 from flower.app.preferences_dialog import PreferencesDialog
 from flower.app.prefs.theme import is_dark
 from flower.app.prefs.interpreters import load_interpreters
+from flower.app.prefs.remote import load_remote_settings
 from flower.app.prefs.recent import add_recent, clear_recent, load_recent, remove_recent
 from flower.app.prefs.terminal import load_terminal
 from flower.app.prefs.editor import load_editor
@@ -215,7 +216,7 @@ class MainWindow(QMainWindow):
     def _generate_script(self) -> None:
         if not self._ensure_saved():
             return
-        path = self._flow.write_script(interpreters=load_interpreters())
+        path = self._flow.write_script(interpreters=load_interpreters(), remote=load_remote_settings())
         # The script exists from here on, so its success is reported first: a
         # missing editor command must not read as a failed generation.
         self.statusBar().showMessage(t("status.script_generated", name=path.name), 3000)
@@ -229,7 +230,8 @@ class MainWindow(QMainWindow):
     def _launch_script(self) -> None:
         if not self._ensure_saved():
             return
-        path = self._flow.run(interpreters=load_interpreters(), terminal=load_terminal())
+        path = self._flow.run(interpreters=load_interpreters(), terminal=load_terminal(),
+                              remote=load_remote_settings())
         if path is not None:
             self.statusBar().showMessage(t("status.script_launched", name=path.name), 3000)
         else:
@@ -294,7 +296,8 @@ class MainWindow(QMainWindow):
             ancestor = ancestor.parent
         if not self._ensure_saved():
             return
-        path = self._flow.run(node_id, interpreters=load_interpreters(), terminal=load_terminal())
+        path = self._flow.run(node_id, interpreters=load_interpreters(), terminal=load_terminal(),
+                              remote=load_remote_settings())
         if path is not None:
             self.statusBar().showMessage(t("status.partial_exec", name=path.name), 3000)
         else:

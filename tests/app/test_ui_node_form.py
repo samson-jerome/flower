@@ -3,6 +3,7 @@ from PySide6.QtWidgets import QMessageBox
 from flower.engine.models.node import Node, NodeType, Variable
 from qt_parameters import ParameterForm
 from flower.app.editor.node_form import NodeForm
+from flower.i18n import t
 
 
 def _make_node():
@@ -276,3 +277,123 @@ def test_code_field_takes_most_of_the_body(qapp):
     qapp.processEvents()
     code = form._type_editors[NodeType.SCRIPT]._body.edit
     assert code.height() >= form._body.scroll_area.viewport().height() // 2
+
+
+def _family():
+    """parent -> node -> child, all plain NOOP nodes."""
+    parent, node, child = (
+        Node(id=str(uuid.uuid4()), name=name, type=NodeType.NOOP)
+        for name in ("parent", "node", "child")
+    )
+    parent.children.append(node)
+    node.parent = parent
+    node.children.append(child)
+    child.parent = node
+    return parent, node, child
+
+
+def test_remote_row_reflects_the_node_flag_and_targets(qapp):
+    _, node, _ = _family()
+    node.is_remote = True
+    node.remote_targets = "srv1\nsrv2"
+    form = NodeForm(node)
+    assert form._remote.value() is True
+    assert form._targets.value() == "srv1\nsrv2"
+
+
+def test_targets_row_only_shows_while_remote_is_checked(qapp):
+    _, node, _ = _family()
+    form = NodeForm(node)
+    label = ParameterForm.label(form._targets)
+    assert form._targets.isHidden() and label.isHidden()
+    form._remote.set_value(True)
+    assert not form._targets.isHidden() and not label.isHidden()
+
+
+def test_remote_row_is_disabled_under_a_remote_ancestor(qapp):
+    parent, node, _ = _family()
+    parent.is_remote = True
+    form = NodeForm(node)
+    assert form._remote.isEnabled() is False
+    assert form._remote.toolTip() == t("form.remote.conflict.ancestor")
+
+
+def test_remote_row_is_disabled_over_a_remote_descendant(qapp):
+    _, node, child = _family()
+    child.is_remote = True
+    form = NodeForm(node)
+    assert form._remote.isEnabled() is False
+    assert form._remote.toolTip() == t("form.remote.conflict.descendant")
+
+
+def test_remote_row_has_no_tip_without_conflict(qapp):
+    _, node, _ = _family()
+    form = NodeForm(node)
+    assert form._remote.isEnabled() is True
+    assert form._remote.toolTip() == ""
+
+
+def test_apply_to_node_writes_the_remote_flag_and_targets(qapp):
+    _, node, _ = _family()
+    form = NodeForm(node)
+    form._remote.set_value(True)
+    form._targets.text.setPlainText("deploy@srv1")
+    form.apply_to_node()
+    assert node.is_remote is True
+    assert node.remote_targets == "deploy@srv1"
+
+
+def test_unchecking_remote_keeps_the_targets(qapp):
+    _, node, _ = _family()
+    node.is_remote = True
+    node.remote_targets = "srv1"
+    form = NodeForm(node)
+    form._remote.set_value(False)
+    form.apply_to_node()
+    assert node.is_remote is False
+    assert node.remote_targets == "srv1"
+
+
+def test_apply_refuses_a_flag_that_became_nested_since_the_form_opened(qapp):
+    parent, node, _ = _family()
+    form = NodeForm(node)
+    form._remote.set_value(True)
+    parent.is_remote = True           # set meanwhile from another editor
+    form.apply_to_node()
+    assert node.is_remote is False
+
+
+def test_apply_keeps_a_nested_flag_the_node_already_had(qapp):
+    parent, node, _ = _family()
+    parent.is_remote = True
+    node.is_remote = True             # hand-edited .flow
+    NodeForm(node).apply_to_node()
+    assert node.is_remote is True
+
+
+def test_remote_conflict_tip_shows_on_the_disabled_row_and_its_label(qapp):
+    parent, node, _ = _family()
+    parent.is_remote = True
+    form = NodeForm(node)
+    tip = t("form.remote.conflict.ancestor")
+    assert form._remote.isEnabled() is False
+    assert form._remote.toolTip() == tip
+    assert ParameterForm.label(form._remote).toolTip() == tip
+
+
+def test_targets_label_follows_the_flag_both_ways_before_the_form_is_shown(qapp):
+    _, node, _ = _family()
+    form = NodeForm(node)
+    label = ParameterForm.label(form._targets)
+    form._remote.set_value(True)
+    assert not form._targets.isHidden() and not label.isHidden()
+    form._remote.set_value(False)
+    assert form._targets.isHidden() and label.isHidden()
+
+
+def test_targets_typed_without_leaving_the_field_are_applied(qapp):
+    _, node, _ = _family()
+    form = NodeForm(node)
+    form._remote.set_value(True)
+    form._targets.text.setPlainText("srv1\n$EXTRA_HOSTS")
+    assert form.get_node_data()["remote_targets"] == "srv1\n$EXTRA_HOSTS"
