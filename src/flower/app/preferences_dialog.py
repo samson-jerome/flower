@@ -2,7 +2,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFontMetrics, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QDialog, QFormLayout, QGroupBox,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox,
     QLabel, QLineEdit, QPushButton, QRadioButton, QSpinBox, QVBoxLayout,
 )
 from pygments.styles import get_style_by_name
@@ -17,6 +17,7 @@ from flower.app.prefs.indent import (
 from flower.app.prefs.terminal import load_terminal, save_terminal
 from flower.app.prefs.editor import load_editor, save_editor
 from flower.app.prefs.language import load_language, save_language
+from flower.app.prefs.remote import load_remote_settings, save_ssh_options, save_remote_cleanup
 from flower.app.editor.code_edit import CodeEdit
 from flower.app.editor.highlighter import PygmentsHighlighter
 
@@ -137,6 +138,23 @@ class PreferencesDialog(QDialog):
         exec_form.addRow(t("dialog.prefs.editor"), self._editor_edit)
         exec_group.setLayout(exec_form)
 
+        remote_group = QGroupBox(t("dialog.prefs.remote"))
+        remote_form = QFormLayout()
+        remote = load_remote_settings()
+        self._ssh_options_edit = QLineEdit(remote.ssh_options)
+        self._ssh_options_edit.setToolTip(t("dialog.prefs.ssh_options.tooltip"))
+        self._ssh_options_edit.editingFinished.connect(
+            lambda: save_ssh_options(self._ssh_options_edit.text())
+        )
+        remote_form.addRow(t("dialog.prefs.ssh_options"), self._ssh_options_edit)
+        self._cleanup_check = QCheckBox(t("dialog.prefs.remote_cleanup"))
+        self._cleanup_check.setChecked(remote.cleanup)
+        # A lambda, not the function itself: the save is looked up at call time,
+        # like the other fields, so tests can stub it.
+        self._cleanup_check.toggled.connect(lambda checked: save_remote_cleanup(checked))
+        remote_form.addRow(self._cleanup_check)
+        remote_group.setLayout(remote_form)
+
         highlight_group = QGroupBox(t("dialog.prefs.highlight"))
         highlight_layout = QVBoxLayout()
         self._light_combo, self._light_preview = self._style_row(
@@ -164,6 +182,7 @@ class PreferencesDialog(QDialog):
         layout.addWidget(display_group)
         layout.addWidget(interp_group)
         layout.addWidget(exec_group)
+        layout.addWidget(remote_group)
         layout.addWidget(highlight_group)
         layout.addWidget(edit_group)
         layout.addStretch()
