@@ -125,6 +125,25 @@ def test_a_remote_loop_runs_each_iteration_once_round_robin(run_flow):
     assert (root / "log").read_text().splitlines()[-1] == " after"
 
 
+def test_each_queue_of_a_remote_loop_prefixes_its_output_with_its_target(run_flow):
+    loop = _link(
+        _node("calc", NodeType.LOOP, is_remote=True, remote_targets="srv1\nsrv2\nsrv1",
+              type_data={"index": "i", "mode": "list", "items": "a\nb\nc"}),
+        _node("w", NodeType.SCRIPT, type_data={
+            "language": "", "body": 'echo "out $i"; echo "err $i" >&2; printf "tail $i"'}),
+    )
+    process, root = run_flow(Graph(roots=[loop, _node("after")]))
+    assert process.returncode == 0, process.stderr
+    lines = process.stdout.splitlines()
+    for prefix, item in (("[srv1#0]", "a"), ("[srv2#1]", "b"), ("[srv1#2]", "c")):
+        assert f"{prefix} Remote calc -> {prefix[1:5]} (i={item})" in lines
+        for text in (f"out {item}", f"err {item}", f"tail {item}"):
+            assert f"{prefix} {text}" in lines
+    # Every queue line is prefixed; the flow's own lines are not.
+    assert lines[-1] == "Executing after"
+    assert not [line for line in lines if "out " in line and not line.startswith("[")]
+
+
 def test_the_same_host_listed_twice_runs_each_iteration_once(run_flow):
     loop = _link(
         _node("calc", NodeType.LOOP, is_remote=True, remote_targets="srv1\nsrv1",

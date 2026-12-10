@@ -152,7 +152,10 @@ def _remote_header(settings: RemoteSettings) -> list[str]:
     time (export -p) followed by the sub-script as one payload file, runs it
     on the target and returns its exit code. A sub-script that cannot be
     read (the main script copied without it) fails the call before anything
-    is sent, rather than running an env-only payload that reports success."""
+    is sent, rather than running an env-only payload that reports success.
+    fl_prefix() tags each line a remote loop's queue prints with its target,
+    so the parallel queues stay readable in the one run terminal; the `||`
+    keeps a last line that has no newline."""
     command = "bash /tmp/$3"
     if settings.cleanup:
         command = "bash /tmp/$3; rc=\\$?; rm -f /tmp/$3; exit \\$rc"
@@ -170,6 +173,13 @@ def _remote_header(settings: RemoteSettings) -> list[str]:
         "    rc=$?",
         '    rm -f "$payload"',
         "    return $rc",
+        "}",
+        "",
+        "fl_prefix() {  # $1 prefix; each line read on stdin is written back behind it",
+        "    local line",
+        "    while IFS= read -r line || [[ -n $line ]]; do",
+        "        printf '%s %s\\n' \"$1\" \"$line\"",
+        "    done",
         "}",
     ]
 
@@ -208,7 +218,11 @@ def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
     file name keeps two queues on the same host (listed twice) apart.
     `wait` is given the queues' pids so it does not also wait for background
     jobs a script node may have started. `< /dev/null` stops the background
-    ssh calls from competing for the terminal's stdin.
+    ssh calls from competing for the terminal's stdin. Each iteration's
+    output, stderr included, goes through fl_prefix() tagged
+    `[<target>#<queue>]`: the queues print to the same terminal at once.
+    The pipe stays inside the queue's subshell, so FL_PIDS still holds the
+    subshells the trap must kill.
 
     Background jobs of a script start with SIGINT ignored, so Ctrl-C alone
     would stop the main script and leave the queues dispatching: the trap
@@ -232,9 +246,11 @@ def _loop_fanout_lines(node: Node, name: str, pad: str) -> list[str]:
         f"{pad}            for ((FL_K=FL_T; FL_K<${{#FL_ITEMS[@]}}; FL_K+=${{#FL_HOSTS[@]}})); do",
         f"{pad}                {index}=${{FL_ITEMS[FL_K]}}",
         f"{pad}                export {index}",
-        f'{pad}                echo "Remote ${{FL_NODE_NAME}} -> ${{FL_HOSTS[FL_T]}} ({index}=${index})"',
-        f'{pad}                fl_remote "${{FL_HOSTS[FL_T]}}" "$FL_DIR/{name}" "{base}_$FL_K.sh" < /dev/null \\',
-        f'{pad}                    || echo "Remote failed on ${{FL_HOSTS[FL_T]}} ({index}=${index})" >&2',
+        f"{pad}                {{",
+        f'{pad}                    echo "Remote ${{FL_NODE_NAME}} -> ${{FL_HOSTS[FL_T]}} ({index}=${index})"',
+        f'{pad}                    fl_remote "${{FL_HOSTS[FL_T]}}" "$FL_DIR/{name}" "{base}_$FL_K.sh" < /dev/null \\',
+        f'{pad}                        || echo "Remote failed on ${{FL_HOSTS[FL_T]}} ({index}=${index})" >&2',
+        f'{pad}                }} 2>&1 | fl_prefix "[${{FL_HOSTS[FL_T]}}#$FL_T]"',
         f"{pad}            done",
         f"{pad}        ) &",
         f"{pad}        FL_PIDS+=($!)",

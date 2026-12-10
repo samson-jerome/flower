@@ -1406,6 +1406,15 @@ def test_the_remote_header_follows_the_banner_and_bakes_the_ssh_options():
         '        ssh $FL_SSH_OPTS "$1" "bash /tmp/$3"\n'
     ) in main
     assert main.index("fl_remote() {") < main.index("G='1'")
+    assert (
+        "fl_prefix() {  # $1 prefix; each line read on stdin is written back behind it\n"
+        "    local line\n"
+        "    while IFS= read -r line || [[ -n $line ]]; do\n"
+        "        printf '%s %s\\n' \"$1\" \"$line\"\n"
+        "    done\n"
+        "}\n"
+    ) in main
+    assert main.index("fl_prefix() {") < main.index("G='1'")
 
 
 def test_cleanup_removes_the_script_on_the_target_and_keeps_its_exit_code():
@@ -1541,10 +1550,12 @@ def test_a_remote_loop_collects_its_items_then_spreads_them_over_the_targets():
         "            for ((FL_K=FL_T; FL_K<${#FL_ITEMS[@]}; FL_K+=${#FL_HOSTS[@]})); do\n"
         "                i=${FL_ITEMS[FL_K]}\n"
         "                export i\n"
-        '                echo "Remote ${FL_NODE_NAME} -> ${FL_HOSTS[FL_T]} (i=$i)"\n'
-        '                fl_remote "${FL_HOSTS[FL_T]}" "$FL_DIR/demo.remote.calc.sh" '
+        "                {\n"
+        '                    echo "Remote ${FL_NODE_NAME} -> ${FL_HOSTS[FL_T]} (i=$i)"\n'
+        '                    fl_remote "${FL_HOSTS[FL_T]}" "$FL_DIR/demo.remote.calc.sh" '
         '"demo.remote.calc_$FL_K.sh" < /dev/null \\\n'
-        '                    || echo "Remote failed on ${FL_HOSTS[FL_T]} (i=$i)" >&2\n'
+        '                        || echo "Remote failed on ${FL_HOSTS[FL_T]} (i=$i)" >&2\n'
+        '                } 2>&1 | fl_prefix "[${FL_HOSTS[FL_T]}#$FL_T]"\n'
         "            done\n"
         "        ) &\n"
         "        FL_PIDS+=($!)\n"
