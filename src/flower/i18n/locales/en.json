@@ -21,6 +21,7 @@
   "dialog.prefs.close": "Close",
   "error.max_children": "Nodes of type \"{type}\" cannot have more than {max} children.",
   "error.cycle": "A node cannot become its own descendant.",
+  "error.nested_remote": "A remote subtree cannot be nested inside another one.",
   "toolbar.add": "Add a child node (C)",
   "toolbar.delete": "Delete the selected node (Del)",
   "toolbar.refresh": "Recompute the layout (R)",

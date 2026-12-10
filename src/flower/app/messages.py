@@ -1,5 +1,5 @@
 from __future__ import annotations
-from flower.engine.errors import CycleError, GraphRuleError, MaxChildrenError
+from flower.engine.errors import CycleError, GraphRuleError, MaxChildrenError, NestedRemoteError
 from flower.i18n import t
 
 
@@ -13,4 +13,6 @@ def rule_message(error: GraphRuleError) -> str:
                  type=error.node_type.value, max=error.max_children)
     if isinstance(error, CycleError):
         return t("error.cycle")
+    if isinstance(error, NestedRemoteError):
+        return t("error.nested_remote")
     return str(error)

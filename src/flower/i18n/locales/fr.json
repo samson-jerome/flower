@@ -21,6 +21,7 @@
   "dialog.prefs.close": "Fermer",
   "error.max_children": "Un nœud « {type} » ne peut avoir plus de {max} enfant(s).",
   "error.cycle": "Un nœud ne peut pas devenir son propre descendant.",
+  "error.nested_remote": "Un sous-arbre distant ne peut pas être imbriqué dans un autre.",
   "toolbar.add": "Ajouter un nœud enfant (C)",
   "toolbar.delete": "Supprimer le nœud sélectionné (Del)",
   "toolbar.refresh": "Recalculer le layout (R)",
