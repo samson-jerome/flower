@@ -1,5 +1,7 @@
+import uuid
 from flower.engine.models.node import (
     Variable, VariableOperation, NodeType, Node, EXECUTABLE_TYPES, can_exec,
+    RemoteConflict, has_remote_ancestor, has_remote_descendant, remote_conflict,
 )
 from flower.engine.models.graph import Graph
 
@@ -86,3 +88,55 @@ def test_can_exec_false_for_a_marked_noop_if_or_loop_node():
 def test_can_exec_false_for_any_unmarked_node():
     for ntype in NodeType:
         assert can_exec(Node(id="n1", name="x", type=ntype)) is False
+
+
+def _chain(*flags: bool) -> list[Node]:
+    """A single-branch tree root -> child -> ..., one node per flag, each
+    node's is_remote taken from its flag."""
+    nodes = [
+        Node(id=str(uuid.uuid4()), name=f"n{i}", type=NodeType.NOOP, is_remote=flag)
+        for i, flag in enumerate(flags)
+    ]
+    for parent, child in zip(nodes, nodes[1:]):
+        parent.children.append(child)
+        child.parent = parent
+    return nodes
+
+
+def test_node_remote_defaults():
+    node = Node(id="x", name="n", type=NodeType.NOOP)
+    assert node.is_remote is False
+    assert node.remote_targets == ""
+
+
+def test_remote_conflict_is_none_on_a_plain_tree():
+    _, child, _ = _chain(False, False, False)
+    assert remote_conflict(child) is None
+
+
+def test_remote_conflict_ignores_the_node_own_flag():
+    _, child, _ = _chain(False, True, False)
+    assert remote_conflict(child) is None
+
+
+def test_remote_conflict_reports_a_remote_ancestor():
+    _, _, leaf = _chain(True, False, False)
+    assert has_remote_ancestor(leaf) is True
+    assert remote_conflict(leaf) == RemoteConflict.ANCESTOR
+
+
+def test_remote_conflict_reports_a_remote_descendant():
+    root, _, _ = _chain(False, False, True)
+    assert has_remote_descendant(root) is True
+    assert remote_conflict(root) == RemoteConflict.DESCENDANT
+
+
+def test_an_ancestor_conflict_takes_precedence_over_a_descendant_one():
+    _, child, _ = _chain(True, False, True)
+    assert remote_conflict(child) == RemoteConflict.ANCESTOR
+
+
+def test_a_root_has_no_remote_ancestor_and_a_leaf_no_remote_descendant():
+    root, leaf = _chain(True, True)
+    assert has_remote_ancestor(root) is False
+    assert has_remote_descendant(leaf) is False

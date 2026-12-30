@@ -31,6 +31,8 @@ def _read_node(el, parent: Node | None = None) -> Node:
         is_active=el.get("active", "1") == "1",
         is_collapsed=el.get("collapsed", "0") == "1",
         is_executable=el.get("executable", "0") == "1",
+        is_remote=el.get("remote", "0") == "1",
+        remote_targets=el.findtext("remote_targets", "") or "",
         description=el.findtext("description", "") or "",
         notes=el.findtext("notes", "") or "",
         variables=_read_vars(el),

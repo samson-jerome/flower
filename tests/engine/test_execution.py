@@ -1,3 +1,4 @@
+import re
 import pytest
 import uuid
 import os
@@ -9,7 +10,7 @@ from flower.engine.execution.traversal import traverse, prune_to_node
 from flower.engine.execution.bash_generator import (
     generate_bash_script, write_bash_script, write_timestamped_bash_script,
     _declare_variable, _script_body_lines, _loop_index, _loop_header, _slug,
-    DEFAULT_INTERPRETERS,
+    DEFAULT_INTERPRETERS, generate_scripts, GeneratedScripts, RemoteSettings,
 )
 
 
@@ -1336,3 +1337,270 @@ def test_write_timestamped_bash_script_with_a_label(tmp_path):
     assert path.name == "demo_build_assets_v2_20260820-143012.sh"
     assert path.exists()
     assert os.access(path, os.X_OK)
+
+
+def _carrier(name="deploy", targets="srv1", *children):
+    """A remote NOOP node over `children` (a single `work` NOOP by default).
+    Built with the file's existing _link(parent, children_list) helper."""
+    return _link(
+        _node(name, is_remote=True, remote_targets=targets), list(children or (_node("work"),))
+    )
+
+
+def test_a_graph_without_remote_node_generates_the_same_script_as_before():
+    root = _link(_node("root"), [_node("child")])
+    scripts = generate_scripts(Graph(roots=[root]), "demo.flow")
+    assert scripts.remotes == {}
+    assert scripts.main == (
+        "#!/bin/bash\n\necho Executing flow 'demo.flow'\n"
+        "\nFL_NODE_NAME='root'\necho Executing ${FL_NODE_NAME}\n"
+        "\nFL_NODE_NAME='child'\necho Executing ${FL_NODE_NAME}\n"
+    )
+
+
+def test_a_remote_node_without_active_child_generates_like_a_plain_one():
+    plain   = _link(_node("root"), [_node("child", is_active=False)])
+    flagged = _link(
+        _node("root", is_remote=True, remote_targets="srv1"), [_node("child", is_active=False)]
+    )
+    assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
+        generate_scripts(Graph(roots=[plain]), "demo.flow")
+
+
+def test_a_remote_node_runs_locally_and_sends_its_children_to_a_sub_script():
+    carrier = _link(
+        _script_node("deploy", "", "echo local", is_remote=True,
+                     remote_targets="deploy@srv1\n  $EXTRA_HOSTS  \n\n"),
+        [_script_node("work", "", "make all")],
+    )
+    scripts = generate_scripts(Graph(roots=[carrier]), "demo.flow")
+    name = "demo.remote.deploy.sh"
+    assert list(scripts.remotes) == [name]
+    assert "echo local" in scripts.main
+    assert "make all" not in scripts.main
+    assert (
+        "for FL_HOST in deploy@srv1 $EXTRA_HOSTS; do\n"
+        '    echo "Remote ${FL_NODE_NAME} -> $FL_HOST"\n'
+        f'    fl_remote "$FL_HOST" "$FL_DIR/{name}" {name} \\\n'
+        '        || echo "Remote failed on $FL_HOST" >&2\n'
+        "done\n"
+    ) in scripts.main
+    assert scripts.remotes[name] == (
+        "#!/bin/bash\n\nFL_NODE_NAME='work'\necho Executing ${FL_NODE_NAME}\nmake all\n"
+    )
+
+
+def test_the_remote_header_follows_the_banner_and_bakes_the_ssh_options():
+    main = generate_scripts(
+        Graph(roots=[_carrier()], variables=[Variable(name="G", value="1")]), "demo.flow",
+        remote=RemoteSettings(ssh_options="-o Port=2222"),
+    ).main
+    assert main.startswith(
+        "#!/bin/bash\n\necho Executing flow 'demo.flow'\n\n"
+        'FL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+        "FL_SSH_OPTS='-o Port=2222'\n"
+    )
+    assert (
+        '    { export -p; cat "$2"; } > "$payload" || { rm -f "$payload"; return 1; }\n'
+        '    scp $FL_SSH_OPTS "$payload" "$1:/tmp/$3" &&\n'
+        '        ssh $FL_SSH_OPTS "$1" "bash /tmp/$3"\n'
+    ) in main
+    assert main.index("fl_remote() {") < main.index("G='1'")
+    assert (
+        "fl_prefix() {  # $1 prefix; each line read on stdin is written back behind it\n"
+        "    local line\n"
+        "    while IFS= read -r line || [[ -n $line ]]; do\n"
+        "        printf '%s %s\\n' \"$1\" \"$line\"\n"
+        "    done\n"
+        "}\n"
+    ) in main
+    assert main.index("fl_prefix() {") < main.index("G='1'")
+
+
+def test_cleanup_removes_the_script_on_the_target_and_keeps_its_exit_code():
+    main = generate_scripts(
+        Graph(roots=[_carrier()]), "demo.flow", remote=RemoteSettings(cleanup=True)
+    ).main
+    assert 'ssh $FL_SSH_OPTS "$1" "bash /tmp/$3; rc=\\$?; rm -f /tmp/$3; exit \\$rc"' in main
+
+
+def test_a_remote_flag_inside_a_remote_block_is_ignored():
+    inner = _carrier("inner", "srv2", _node("leaf"))
+    outer = _carrier("outer", "srv1", inner)
+    scripts = generate_scripts(Graph(roots=[outer]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.outer.sh"]
+    sub = scripts.remotes["demo.remote.outer.sh"]
+    assert "fl_remote" not in sub
+    assert "FL_NODE_NAME='leaf'" in sub
+
+
+def test_a_remote_node_inside_a_local_loop_still_fans_out():
+    loop = _link(_loop_node("each", {"index": "i", "mode": "list", "items": "a"}), [_carrier()])
+    assert list(generate_scripts(Graph(roots=[loop]), "demo.flow").remotes) == \
+        ["demo.remote.deploy.sh"]
+
+
+def test_a_remote_node_inside_a_local_if_branch_still_fans_out():
+    check = _link(_if_node("check", "-f x"), [_carrier()])
+    assert list(generate_scripts(Graph(roots=[check]), "demo.flow").remotes) == \
+        ["demo.remote.deploy.sh"]
+
+
+def test_sub_scripts_are_named_after_the_main_script_slugged_and_deduplicated():
+    scripts = generate_scripts(
+        Graph(roots=[_carrier("dé ploy"), _carrier("dé ploy")]), "demo.flow",
+        script_stem="demo_20260923-142233",
+    )
+    names = list(scripts.remotes)
+    assert names == [
+        "demo_20260923-142233.remote.d_ploy.sh",
+        "demo_20260923-142233.remote.d_ploy-2.sh",
+    ]
+    assert all(re.fullmatch(r"[A-Za-z0-9._-]+", name) for name in names)
+
+
+def test_generate_bash_script_returns_the_main_script():
+    graph = Graph(roots=[_carrier()])
+    assert generate_bash_script(graph, "demo.flow") == generate_scripts(graph, "demo.flow").main
+
+
+def test_write_timestamped_bash_script_writes_the_sub_scripts_next_to_the_main_one(tmp_path):
+    main = write_timestamped_bash_script(
+        Graph(roots=[_carrier()]), tmp_path / "demo.flow", "20260923-142233"
+    )
+    sub = tmp_path / "demo_20260923-142233.remote.deploy.sh"
+    assert main == tmp_path / "demo_20260923-142233.sh"
+    assert sub.read_text().startswith("#!/bin/bash\n")
+    assert sub.stat().st_mode & 0o777 == 0o755
+    assert f'"$FL_DIR/{sub.name}"' in main.read_text()
+
+
+def test_write_bash_script_writes_the_sub_scripts_too(tmp_path):
+    write_bash_script(Graph(roots=[_carrier()]), tmp_path / "demo.flow")
+    assert (tmp_path / "demo.remote.deploy.sh").exists()
+    assert '"$FL_DIR/demo.remote.deploy.sh"' in (tmp_path / "demo.sh").read_text()
+
+
+def _remote_if(then_active=True, else_active=True):
+    return _link(
+        _if_node("check", "-f /tmp/x", is_remote=True, remote_targets="srv1"),
+        [_node("yes", is_active=then_active), _node("no", is_active=else_active)],
+    )
+
+
+def test_a_remote_if_keeps_its_condition_local_and_sends_each_branch():
+    scripts = generate_scripts(Graph(roots=[_remote_if()]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.then.sh", "demo.remote.check.else.sh"]
+    assert "if [ -f /tmp/x ]; then\n    for FL_HOST in srv1; do\n" in scripts.main
+    then_part, else_part = scripts.main.split("\nelse\n")
+    assert '"$FL_DIR/demo.remote.check.then.sh"' in then_part
+    assert '"$FL_DIR/demo.remote.check.else.sh"' in else_part
+    assert "FL_NODE_NAME='yes'" in scripts.remotes["demo.remote.check.then.sh"]
+    assert "FL_NODE_NAME='no'" in scripts.remotes["demo.remote.check.else.sh"]
+    assert "FL_NODE_NAME='yes'" not in scripts.main
+
+
+def test_a_remote_if_with_an_inactive_else_branch_sends_only_the_then_branch():
+    scripts = generate_scripts(Graph(roots=[_remote_if(else_active=False)]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.then.sh"]
+    assert "\nelse\n" not in scripts.main
+
+
+def test_a_remote_if_with_an_inactive_then_branch_keeps_the_colon_filler():
+    scripts = generate_scripts(Graph(roots=[_remote_if(then_active=False)]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.check.else.sh"]
+    assert "if [ -f /tmp/x ]; then\n    :\nelse\n" in scripts.main
+
+
+def test_a_remote_if_without_active_branch_generates_like_a_plain_one():
+    plain = _link(_if_node("check", "-f /tmp/x"), [_node("yes", is_active=False)])
+    flagged = _link(
+        _if_node("check", "-f /tmp/x", is_remote=True, remote_targets="srv1"),
+        [_node("yes", is_active=False)],
+    )
+    assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
+        generate_scripts(Graph(roots=[plain]), "demo.flow")
+
+
+def _remote_loop(type_data, targets="srv1\nsrv2"):
+    return _link(
+        _loop_node("calc", type_data, is_remote=True, remote_targets=targets), [_node("work")]
+    )
+
+
+def test_a_remote_loop_collects_its_items_then_spreads_them_over_the_targets():
+    loop = _remote_loop({"index": "i", "mode": "range", "start": 1, "end": 3, "step": 1})
+    scripts = generate_scripts(Graph(roots=[loop]), "demo.flow")
+    assert list(scripts.remotes) == ["demo.remote.calc.sh"]
+    assert "FL_NODE_NAME='work'" in scripts.remotes["demo.remote.calc.sh"]
+    assert scripts.main.endswith(
+        "\nFL_NODE_NAME='calc'\necho Executing ${FL_NODE_NAME}\n"
+        "FL_ITEMS=()\n"
+        "for ((i=1; i<=3; i+=1)); do\n"
+        '    FL_ITEMS+=("$i")\n'
+        "done\n"
+        "FL_HOSTS=(srv1 srv2)\n"
+        "if (( ${#FL_HOSTS[@]} == 0 )); then\n"
+        '    echo "Remote ${FL_NODE_NAME}: no target" >&2\n'
+        "else\n"
+        "    FL_PIDS=()\n"
+        """    trap 'kill "${FL_PIDS[@]}" 2>/dev/null; exit 130' INT TERM\n"""
+        "    for ((FL_T=0; FL_T<${#FL_HOSTS[@]}; FL_T++)); do\n"
+        "        (\n"
+        "            for ((FL_K=FL_T; FL_K<${#FL_ITEMS[@]}; FL_K+=${#FL_HOSTS[@]})); do\n"
+        "                i=${FL_ITEMS[FL_K]}\n"
+        "                export i\n"
+        "                {\n"
+        '                    echo "Remote ${FL_NODE_NAME} -> ${FL_HOSTS[FL_T]} (i=$i)"\n'
+        '                    fl_remote "${FL_HOSTS[FL_T]}" "$FL_DIR/demo.remote.calc.sh" '
+        '"demo.remote.calc_$FL_K.sh" < /dev/null \\\n'
+        '                        || echo "Remote failed on ${FL_HOSTS[FL_T]} (i=$i)" >&2\n'
+        '                } 2>&1 | fl_prefix "[${FL_HOSTS[FL_T]}#$FL_T]"\n'
+        "            done\n"
+        "        ) &\n"
+        "        FL_PIDS+=($!)\n"
+        "    done\n"
+        '    wait "${FL_PIDS[@]}"\n'
+        "    trap - INT TERM\n"
+        "fi\n"
+    )
+
+
+def test_a_remote_loop_collects_an_expression_with_the_regular_header():
+    loop = _remote_loop({"index": "f", "mode": "expression", "expression": "ls *.csv"})
+    main = generate_scripts(Graph(roots=[loop]), "demo.flow").main
+    assert 'FL_ITEMS=()\nfor f in $(ls *.csv); do\n    FL_ITEMS+=("$f")\ndone\n' in main
+
+
+def test_a_remote_loop_with_an_empty_index_uses_the_generated_name():
+    loop = _remote_loop({"index": "", "mode": "list", "items": "a"})
+    main = generate_scripts(Graph(roots=[loop]), "demo.flow").main
+    assert 'FL_ITEMS+=("$FL_LOOP_INDEX")' in main
+    assert "export FL_LOOP_INDEX\n" in main
+
+
+def test_a_remote_loop_without_active_child_generates_like_a_plain_loop():
+    data = {"index": "i", "mode": "list", "items": "a"}
+    plain   = _link(_loop_node("calc", data), [_node("work", is_active=False)])
+    flagged = _link(
+        _loop_node("calc", data, is_remote=True, remote_targets="srv1"),
+        [_node("work", is_active=False)],
+    )
+    assert generate_scripts(Graph(roots=[flagged]), "demo.flow") == \
+        generate_scripts(Graph(roots=[plain]), "demo.flow")
+
+
+def test_the_main_script_stem_is_slugged_in_sub_script_names():
+    scripts = generate_scripts(Graph(roots=[_carrier()]), "l'inventaire du mois.flow")
+    assert list(scripts.remotes) == ["l_inventaire_du_mois.remote.deploy.sh"]
+
+
+@pytest.mark.parametrize("if_first", [True, False])
+def test_an_if_branch_name_never_collides_with_another_remote_node(if_first):
+    check, other = _remote_if(), _carrier("check.then")
+    roots = [check, other] if if_first else [other, check]
+    scripts = generate_scripts(Graph(roots=roots), "demo.flow")
+    assert len(scripts.remotes) == 3
+    yes_script, = (n for n, text in scripts.remotes.items() if "FL_NODE_NAME='yes'" in text)
+    assert yes_script.endswith(".then.sh")
+    assert f'"$FL_DIR/{yes_script}"' in scripts.main

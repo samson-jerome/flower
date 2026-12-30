@@ -3,7 +3,8 @@ import pytest
 from pathlib import Path
 from flower.engine import api as api_module
 from flower.engine.api import FlowGraph
-from flower.engine.errors import CycleError, MaxChildrenError
+from flower.engine.errors import CycleError, MaxChildrenError, NestedRemoteError
+from flower.engine.execution.bash_generator import RemoteSettings
 from flower.engine.execution.runner import DEFAULT_EDITOR, DEFAULT_TERMINAL
 from flower.engine.models.graph import Graph
 from flower.engine.models.node import Node, NodeType
@@ -600,3 +601,89 @@ def test_a_new_root_is_active():
     flow = FlowGraph.new()
 
     assert flow.add_node(None).is_active is True
+
+
+def test_reparent_refuses_a_remote_node_under_a_remote_ancestor():
+    flow, root, child, grandchild, other = _tree()
+    root.is_remote = True
+    other.is_remote = True
+    with pytest.raises(NestedRemoteError) as raised:
+        flow.reparent(other.id, grandchild.id)
+    assert raised.value.node_id == other.id
+    assert other in flow.graph.roots
+    assert flow.is_dirty is False
+
+
+def test_reparent_refuses_a_subtree_holding_a_remote_node_under_a_remote_node():
+    flow, root, child, grandchild, other = _tree()
+    grandchild.is_remote = True
+    other.is_remote = True
+    with pytest.raises(NestedRemoteError):
+        flow.reparent(child.id, other.id)
+    assert child.parent is root
+
+
+def test_reparent_accepts_a_remote_node_under_a_plain_branch():
+    flow, root, child, grandchild, other = _tree()
+    other.is_remote = True
+    flow.reparent(other.id, grandchild.id)
+    assert other.parent is grandchild
+
+
+def test_reordering_within_the_same_parent_ignores_an_existing_nesting():
+    flow, root, child, grandchild, other = _tree()
+    root.is_remote = True
+    child.is_remote = True          # nested by hand in the .flow
+    flow.reparent(child.id, root.id, 0)
+    assert root.children == [child]
+
+
+def test_add_node_under_a_remote_node_is_not_remote():
+    flow, root, *_ = _tree()
+    root.is_remote = True
+    assert flow.add_node(root.id).is_remote is False
+
+
+def test_write_run_script_writes_the_sub_scripts_with_the_remote_settings(tmp_path):
+    flow, first, second = _script_flow(tmp_path)
+    first.is_remote = True
+    first.remote_targets = "srv1"
+    path = flow.write_run_script(remote=RemoteSettings("-o Port=2222"), timestamp="20260923-142233")
+    assert (tmp_path / "demo_20260923-142233.remote.first.sh").exists()
+    assert "FL_SSH_OPTS='-o Port=2222'" in path.read_text()
+
+
+def test_write_script_writes_the_sub_scripts(tmp_path):
+    flow, first, second = _script_flow(tmp_path)
+    first.is_remote = True
+    first.remote_targets = "srv1"
+    flow.write_script(remote=RemoteSettings())
+    assert (tmp_path / "demo.remote.first.sh").exists()
+
+
+def test_generate_script_forwards_the_remote_settings(tmp_path):
+    flow, first, second = _script_flow(tmp_path)
+    first.is_remote = True
+    first.remote_targets = "srv1"
+    assert "rm -f /tmp/$3" in flow.generate_script(remote=RemoteSettings(cleanup=True))
+
+
+def test_run_forwards_the_remote_settings(tmp_path, monkeypatch):
+    flow, first, second = _script_flow(tmp_path)
+    first.is_remote = True
+    first.remote_targets = "srv1"
+    monkeypatch.setattr("flower.engine.api.run_script", lambda path, terminal: True)
+    path = flow.run(remote=RemoteSettings(cleanup=True))
+    assert "rm -f /tmp/$3" in path.read_text()
+
+
+def test_partial_run_inside_a_remote_block_truncates_the_sub_script(tmp_path):
+    flow, first, second = _script_flow(tmp_path)
+    third = flow.add_node(second.id, NodeType.SCRIPT, "third")
+    first.is_remote = True
+    first.remote_targets = "srv1"
+    flow.save()
+    path = flow.write_run_script(second.id, timestamp="20260923-142233")
+    sub = (path.parent / f"{path.stem}.remote.first.sh").read_text()
+    assert "FL_NODE_NAME='second'" in sub
+    assert "FL_NODE_NAME='third'" not in sub

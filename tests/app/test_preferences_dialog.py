@@ -10,6 +10,8 @@ from flower.app.prefs import highlight_styles as highlight_styles_mod
 from flower.app.prefs import indent as indent_mod
 from flower.app.prefs import terminal as terminal_mod
 from flower.app.prefs import editor as editor_mod
+from flower.app.prefs import remote as remote_mod
+from flower.i18n import t
 from flower.app.prefs.theme import Theme, load_theme, save_theme
 from flower.app.prefs.interpreters import load_interpreters, save_interpreter
 from flower.app.prefs.highlight_styles import DARK_STYLES, LIGHT_STYLES, load_style, save_style
@@ -38,6 +40,7 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(terminal_mod, "QSettings", settings_factory)
     monkeypatch.setattr(editor_mod, "QSettings", settings_factory)
     monkeypatch.setattr(language_mod, "QSettings", settings_factory)
+    monkeypatch.setattr(remote_mod, "QSettings", settings_factory)
 
 
 @pytest.fixture(autouse=True)
@@ -230,3 +233,38 @@ def test_the_restart_notice_appears_only_once_a_language_is_chosen(qapp):
     assert not dialog._language_notice.isVisibleTo(dialog)
     dialog._language_combo.setCurrentIndex(dialog._language_combo.findData("en"))
     assert dialog._language_notice.isVisibleTo(dialog)
+
+
+def test_dialog_preselects_the_remote_preferences(qapp):
+    remote_mod.save_ssh_options("-o Port=2222")
+    remote_mod.save_remote_cleanup(True)
+    dialog = PreferencesDialog()
+    assert dialog._ssh_options_edit.text() == "-o Port=2222"
+    assert dialog._cleanup_check.isChecked() is True
+
+
+def test_ssh_options_field_saves_on_editing_finished(qapp, monkeypatch):
+    saved = []
+    monkeypatch.setattr(
+        "flower.app.preferences_dialog.save_ssh_options", lambda text: saved.append(text)
+    )
+    dialog = PreferencesDialog()
+    dialog._ssh_options_edit.setText("-o BatchMode=yes")
+    dialog._ssh_options_edit.editingFinished.emit()
+    assert saved == ["-o BatchMode=yes"]
+
+
+def test_cleanup_checkbox_saves_when_toggled(qapp, monkeypatch):
+    saved = []
+    monkeypatch.setattr(
+        "flower.app.preferences_dialog.save_remote_cleanup", lambda value: saved.append(value)
+    )
+    dialog = PreferencesDialog()
+    dialog._cleanup_check.setChecked(True)
+    assert saved == [True]
+
+
+def test_remote_group_is_translated(qapp):
+    dialog = PreferencesDialog()
+    assert dialog._ssh_options_edit.toolTip() == t("dialog.prefs.ssh_options.tooltip")
+    assert dialog._cleanup_check.text() == t("dialog.prefs.remote_cleanup")

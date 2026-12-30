@@ -321,3 +321,20 @@ def test_the_english_catalog_resolves_to_english_ui(qapp, tmp_path, monkeypatch)
         assert win.windowTitle() == "Flower — Untitled"
     finally:
         i18n.load("fr")
+
+
+def test_exec_node_bakes_the_remote_preferences_into_the_script(qapp, tmp_path, monkeypatch):
+    from flower.engine.execution.bash_generator import RemoteSettings
+    target = _link(_script_node("target", executable=True), [])
+    root   = _link(_script_node("root"), [target])
+    root.is_remote = True
+    root.remote_targets = "srv1"
+    monkeypatch.setattr(
+        "flower.app.main_window.load_remote_settings",
+        lambda: RemoteSettings(ssh_options="-o BatchMode=yes"),
+    )
+    win, launched = _window(Graph(roots=[root]), tmp_path / "demo.flow", monkeypatch)
+
+    win._exec_node(target.id)
+
+    assert "FL_SSH_OPTS='-o BatchMode=yes'" in launched[0].read_text()

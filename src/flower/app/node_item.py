@@ -51,6 +51,7 @@ class NodeItem(QGraphicsItem):
         self.setPos(pos.x, pos.y)
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(node.remote_targets if node.is_remote else "")
 
     @property
     def node_id(self) -> str:
@@ -70,6 +71,7 @@ class NodeItem(QGraphicsItem):
     def refresh(self, node: Node, pos: NodePos) -> None:
         self._node = node
         self._pos  = pos
+        self.setToolTip(node.remote_targets if node.is_remote else "")
         self.setPos(pos.x, pos.y)
         self.prepareGeometryChange()
         self.update()

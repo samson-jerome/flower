@@ -151,3 +151,16 @@ def test_press_on_the_activity_dot_still_toggles(qapp):
     signals.active_toggled.connect(received.append)
     item.mousePressEvent(_mouse_event(QEvent.Type.GraphicsSceneMousePress, 10.0))
     assert received == [node.id]
+
+
+def test_a_remote_node_item_shows_its_targets_as_tooltip(qapp):
+    node = _node("deploy")
+    node.is_remote = True
+    node.remote_targets = "srv1\nsrv2"
+    item = NodeItem(node, NodePos(0, 0, 150), NodeItemSignals())
+    assert item.toolTip() == "srv1\nsrv2"
+
+
+def test_a_plain_node_item_has_no_tooltip(qapp):
+    item = NodeItem(_node("plain"), NodePos(0, 0, 150), NodeItemSignals())
+    assert item.toolTip() == ""

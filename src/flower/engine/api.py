@@ -4,9 +4,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 from flower.engine.dot import write_dot, write_dot_active
-from flower.engine.errors import CycleError, MaxChildrenError
+from flower.engine.errors import CycleError, MaxChildrenError, NestedRemoteError
 from flower.engine.execution.bash_generator import (
-    generate_bash_script, write_bash_script, write_timestamped_bash_script,
+    RemoteSettings, generate_bash_script, write_bash_script, write_timestamped_bash_script,
 )
 from flower.engine.execution.runner import (
     DEFAULT_EDITOR, DEFAULT_TERMINAL, open_editor, open_terminal, run_script,
@@ -15,7 +15,9 @@ from flower.engine.execution.traversal import prune_to_node
 from flower.engine.io.xml_reader import read_flow
 from flower.engine.io.xml_writer import write_flow
 from flower.engine.models.graph import Graph
-from flower.engine.models.node import MAX_CHILDREN, Node, NodeType
+from flower.engine.models.node import (
+    MAX_CHILDREN, Node, NodeType, has_remote_ancestor, has_remote_descendant,
+)
 
 
 class FlowGraph:
@@ -178,10 +180,11 @@ class FlowGraph:
         what dropping on the canvas does.
 
         Raises CycleError when the target is the node itself or one of its
-        descendants, and MaxChildrenError when the target type is full --
-        except when the target is already the node's own parent: reordering
-        within the same parent adds no child, so the type's cap does not
-        apply there."""
+        descendants, MaxChildrenError when the target type is full, and
+        NestedRemoteError when the move would put a remote node under a
+        remote ancestor. The last two are skipped when the target is already
+        the node's own parent: reordering changes neither its child count
+        nor its ancestry."""
         node   = self._require(node_id)
         parent = self._require(new_parent_id) if new_parent_id is not None else None
         if parent is not None:
@@ -189,6 +192,7 @@ class FlowGraph:
                 raise CycleError(node_id)
             if node.parent is not parent:
                 self._check_capacity(parent)
+                self._check_remote_nesting(node, parent)
         self._detach(node)
         self._attach(node, parent, index)
         self.mark_modified()
@@ -241,6 +245,15 @@ class FlowGraph:
         max_children = MAX_CHILDREN.get(parent.type)
         if max_children is not None and len(parent.children) >= max_children:
             raise MaxChildrenError(parent.type, max_children)
+
+    def _check_remote_nesting(self, node: Node, parent: Node) -> None:
+        """Refuse a move that would put a remote node -- `node` itself or one
+        of its descendants -- under a remote ancestor: remote blocks never
+        nest, and the generator would only honour the outermost flag."""
+        moving_remote = node.is_remote or has_remote_descendant(node)
+        target_remote = parent.is_remote or has_remote_ancestor(parent)
+        if moving_remote and target_remote:
+            raise NestedRemoteError(node.id)
 
     def _attach(self, node: Node, parent: Node | None, index: int | None = None) -> None:
         node.parent = parent
@@ -295,24 +308,27 @@ class FlowGraph:
 
     def generate_script(
         self, from_node_id: str | None = None, interpreters: dict[str, str] | None = None,
+        remote: RemoteSettings | None = None,
     ) -> str:
-        """The script text. Touches no file."""
+        """The main script text. Touches no file."""
         return generate_bash_script(
-            self._script_graph(from_node_id), self._flow_name(), interpreters
+            self._script_graph(from_node_id), self._flow_name(), interpreters, remote
         )
 
     def write_script(
         self, from_node_id: str | None = None, interpreters: dict[str, str] | None = None,
+        remote: RemoteSettings | None = None,
     ) -> Path:
         """Write <stem>.sh next to the flow -- the "Generate the script"
-        action -- and return its path."""
+        action -- plus one sub-script per remote block, and return the main
+        script's path."""
         path = self._require_path()
-        write_bash_script(self._script_graph(from_node_id), path, interpreters)
+        write_bash_script(self._script_graph(from_node_id), path, interpreters, remote)
         return path.with_suffix(".sh")
 
     def write_run_script(
         self, from_node_id: str | None = None, interpreters: dict[str, str] | None = None,
-        timestamp: str | None = None,
+        timestamp: str | None = None, remote: RemoteSettings | None = None,
     ) -> Path:
         """Write <stem>[_<label>]_<timestamp>.sh, the script a run executes,
         and return its path. `timestamp` is computed here when omitted: this
@@ -322,17 +338,17 @@ class FlowGraph:
         graph = self._script_graph(from_node_id)
         label = self._require(from_node_id).name if from_node_id is not None else ""
         stamp = timestamp if timestamp is not None else datetime.now().strftime("%Y%m%d-%H%M%S")
-        return write_timestamped_bash_script(graph, path, stamp, interpreters, label)
+        return write_timestamped_bash_script(graph, path, stamp, interpreters, label, remote)
 
     def run(
         self, from_node_id: str | None = None, interpreters: dict[str, str] | None = None,
-        terminal: str | None = None,
+        terminal: str | None = None, remote: RemoteSettings | None = None,
     ) -> Path | None:
         """Write the run script and open it in a terminal. Returns the script
         path when the terminal started, None when it could not -- callers name
         the script in what they report to the user, and a script that was
         written but never launched is not something to announce as running."""
-        script_path = self.write_run_script(from_node_id, interpreters)
+        script_path = self.write_run_script(from_node_id, interpreters, remote=remote)
         started = run_script(script_path, terminal if terminal is not None else DEFAULT_TERMINAL)
         return script_path if started else None
 

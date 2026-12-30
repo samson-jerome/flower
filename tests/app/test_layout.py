@@ -118,3 +118,27 @@ def test_column_width_stays_capped_with_the_exec_pill():
     node = _node("x" * 60, NodeType.SCRIPT)
     node.is_executable = True
     assert compute_layout([node], width_fn)[node.id].width == MAX_NODE_WIDTH
+
+
+def test_a_remote_node_label_is_marked():
+    n = _node("deploy")
+    n.is_remote = True
+    assert node_label(n) == "⇄ deploy"
+
+
+def test_a_nested_remote_flag_is_not_marked():
+    parent, child = _node("outer"), _node("inner")
+    parent.is_remote = child.is_remote = True
+    parent.children.append(child)
+    child.parent = parent
+    assert node_label(child) == "inner"
+
+
+def test_the_remote_mark_widens_the_column():
+    # Long enough to clear MIN_NODE_WIDTH, short enough to stay under
+    # MAX_NODE_WIDTH with the module's 8px-per-character width_fn.
+    name = "a" * 20
+    plain, remote = _node(name), _node(name)
+    remote.is_remote = True
+    assert compute_layout([remote], width_fn)[remote.id].width > \
+        compute_layout([plain], width_fn)[plain.id].width

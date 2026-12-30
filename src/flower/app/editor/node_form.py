@@ -2,9 +2,11 @@ from __future__ import annotations
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QStackedWidget, QSplitter, QApplication, QMessageBox,
 )
-from qt_parameters import BoolParameter, ComboParameter, ParameterEditor
+from qt_parameters import BoolParameter, ComboParameter, ParameterEditor, ParameterForm
 from PySide6.QtCore import Qt, Signal
-from flower.engine.models.node import Node, NodeType, MAX_CHILDREN, EXECUTABLE_TYPES
+from flower.engine.models.node import (
+    Node, NodeType, MAX_CHILDREN, EXECUTABLE_TYPES, RemoteConflict, remote_conflict,
+)
 from flower.app.editor.type_editors import make_type_editor
 from flower.app.editor.params import LiveStringParameter, setup_form, stretch_last_row
 from flower.app.vars_panel import VarsPanel
@@ -65,6 +67,14 @@ class NodeForm(QWidget):
         self._executable = BoolParameter("executable")
         self._executable.set_label(t("form.executable"))
         self._executable.set_value(node.is_executable)
+        self._remote = BoolParameter("remote")
+        self._remote.set_label(t("form.remote"))
+        self._remote.set_value(node.is_remote)
+        self._targets = LiveStringParameter("targets")
+        self._targets.set_label(t("form.remote_targets"))
+        self._targets.set_area(True)
+        self._targets.set_placeholder(t("form.remote_targets.placeholder"))
+        self._targets.set_value(node.remote_targets)
 
         self._stack: QStackedWidget = QStackedWidget()
         self._type_editors: dict[NodeType, QWidget] = {}
@@ -74,7 +84,10 @@ class NodeForm(QWidget):
             self._stack.addWidget(editor)
 
         self._body = setup_form(ParameterEditor(), nested=False)
-        for param in (self._type_combo, self._name, self._active, self._executable):
+        for param in (
+            self._type_combo, self._name, self._active, self._executable,
+            self._remote, self._targets,
+        ):
             self._body.add_parameter(param)
         self._body.add_widget(self._stack)
         stretch_last_row(self._body)
@@ -83,7 +96,9 @@ class NodeForm(QWidget):
         # set_value() emit too.
         self._refresh_type_editor(node.type)
         self._refresh_executable_row(node.type)
+        self._refresh_remote_rows()
         self._type_combo.value_changed.connect(self._on_type_changed)
+        self._remote.value_changed.connect(self._refresh_remote_rows)
         self._executable.value_changed.connect(self._emit_exec_state)
         self._active.value_changed.connect(self._emit_exec_state)
 
@@ -177,6 +192,33 @@ class NodeForm(QWidget):
         # qt-parameters mirrors the enabled state onto the row's label.
         self._executable.setEnabled(ntype in EXECUTABLE_TYPES)
 
+    def _refresh_remote_rows(self, *_args) -> None:
+        """The flag is refused when it would nest one remote block in another.
+        A flag the node already has is left checked, so a hand-edited nested
+        flag stays visible, though inert. The targets row only shows while
+        the flag is checked; its text is kept either way, so unchecking by
+        mistake loses nothing."""
+        conflict = remote_conflict(self._node)
+        # qt-parameters mirrors the enabled state onto the row's label.
+        self._remote.setEnabled(conflict is None)
+        # Qt's own tooltip, on the row and its label: qt-parameters never
+        # shows its tooltip on a disabled label, and the tip only matters
+        # while the row is disabled.
+        # Built here, not at import time: the catalog is not loaded yet then.
+        # Literal t() calls, so the catalog tests see the keys.
+        tips = {
+            RemoteConflict.ANCESTOR:   t("form.remote.conflict.ancestor"),
+            RemoteConflict.DESCENDANT: t("form.remote.conflict.descendant"),
+        }
+        tip = tips[conflict] if conflict is not None else ""
+        self._remote.setToolTip(tip)
+        ParameterForm.label(self._remote).setToolTip(tip)
+        # Set on the label explicitly: qt-parameters mirrors visibility through
+        # Show/Hide events, which a form not yet on screen never receives.
+        visible = self._remote.value()
+        self._targets.setVisible(visible)
+        ParameterForm.label(self._targets).setVisible(visible)
+
     def get_node_data(self) -> dict:
         ntype = NodeType(self._type_combo.value())
         return {
@@ -184,6 +226,8 @@ class NodeForm(QWidget):
             "type":          ntype,
             "is_active":     self._active.value(),
             "is_executable": self._executable.value() and ntype in EXECUTABLE_TYPES,
+            "is_remote":      self._remote.value(),
+            "remote_targets": self._targets.value(),
             "description":   self._description.text(),
             "type_data":     self._type_editors[ntype].get_data(),
             "variables":     self._vars.get_variables(),
@@ -195,6 +239,13 @@ class NodeForm(QWidget):
         self._node.type          = data["type"]
         self._node.is_active     = data["is_active"]
         self._node.is_executable = data["is_executable"]
+        # Re-checked at apply time, not only when the form was built: another
+        # editor may have flagged a relative since. A flag the node already
+        # had is kept, so applying never silently rewrites a hand-edited flow.
+        self._node.is_remote = data["is_remote"] and (
+            self._node.is_remote or remote_conflict(self._node) is None
+        )
+        self._node.remote_targets = data["remote_targets"]
         self._node.description   = data["description"]
         self._node.type_data     = data["type_data"]
         self._node.variables     = data["variables"]

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Callable, NamedTuple
-from flower.engine.models.node import Node, NodeType, can_exec
+from flower.engine.models.node import Node, NodeType, can_exec, has_remote_ancestor
 
 NODE_STEP      = 44.0
 NODE_PADDING_H = 24.0
@@ -20,7 +20,7 @@ class NodePos(NamedTuple):
     width: float
 
 
-def node_label(node: Node) -> str:
+def _type_label(node: Node) -> str:
     t = node.type
     d = node.type_data
     if t == NodeType.SCRIPT:
@@ -38,6 +38,15 @@ def node_label(node: Node) -> str:
             return f"{node.name} [{idx}: expr]"
         return f"{node.name} [{idx}: {d.get('start', 0)}..{d.get('end', 0)}]"
     return node.name
+
+
+def node_label(node: Node) -> str:
+    """The text drawn on a node. A remote node is marked, unless an ancestor
+    already is -- that nested flag is inert. The mark goes through the label
+    rather than a button zone, so _collect_widths() widens the column for it
+    and the clickable geometry of NodeItem is untouched."""
+    label = _type_label(node)
+    return f"⇄ {label}" if node.is_remote and not has_remote_ancestor(node) else label
 
 
 def _collect_widths(node: Node, depth: int, width_fn: Callable[[str], float], widths: dict[int, float]) -> None:
